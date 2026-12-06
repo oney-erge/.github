@@ -4,9 +4,16 @@ name: Dependabot auto-merge
 # small caller (.github/workflows/dependabot-automerge.yml) that owns the
 # triggers, permissions and concurrency, and calls this workflow.
 #
-# Squash-merges a Dependabot pull request once every workflow run, check and
-# status on its current head has passed and the branch is up to date with the
-# base. Version updates that cross a major version are left open for review.
+# Lands a Dependabot pull request once every workflow run, check and status on
+# its current head has passed and the branch is up to date with the base.
+# Version updates that cross a major version are left open for review.
+#
+# It lands as one commit authored and committed by the repository owner (their
+# name and GitHub no-reply address), not as a squash-merge: GitHub makes the
+# pull request's author (dependabot[bot]) the author of a squash commit, and the
+# owner is to be the only author on the default branch. The commit has exactly
+# the tree that passed, on top of the base as it is now; the base only moves
+# forward, and the pull request is closed with a pointer to the commit.
 on:
   workflow_call:
     inputs:
@@ -39,6 +46,27 @@ jobs:
           if [ -z "$PR" ]; then echo "No open Dependabot pull request for this event."; exit 0; fi
           [ "$(gh pr view "$PR" -R "$REPO" --json author --jq .author.login)" = "app/dependabot" ] || {
             echo "#$PR is not a Dependabot pull request."; exit 0; }
+
+          owner=$(gh api "repos/$REPO" --jq .owner.login)
+          read -r owner_id owner_name < <(gh api "users/$owner" --jq '"\(.id) \(.name // .login)"')
+          owner_email="$owner_id+$owner@users.noreply.github.com"
+          # One commit under the owner's name with the tested head's tree, on top of
+          # the base. Fails (and the loop looks again) when the base has moved on.
+          land() {
+            local head=$1 base=$2 tip tree title commit
+            tip=$(gh api "repos/$REPO/git/ref/heads/$base" --jq .object.sha)
+            [ "$(gh api "repos/$REPO/compare/$tip...$head" --jq .behind_by)" = 0 ] || return 1
+            tree=$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)
+            title=$(gh pr view "$PR" -R "$REPO" --json title --jq .title)
+            commit=$(gh api "repos/$REPO/git/commits" -f message="$title (#$PR)" -f tree="$tree" -f "parents[]=$tip" \
+              -f "author[name]=$owner_name" -f "author[email]=$owner_email" \
+              -f "committer[name]=$owner_name" -f "committer[email]=$owner_email" --jq .sha) || return 1
+            gh api -X PATCH "repos/$REPO/git/refs/heads/$base" -f sha="$commit" -F force=false >/dev/null || return 1
+            gh pr close "$PR" -R "$REPO" --delete-branch \
+              --comment "Committed to $base as $commit under $owner_name's name." >/dev/null \
+              || echo "::warning::$commit is on $base, but #$PR could not be closed"
+            echo "#$PR landed on $base as $commit."
+          }
 
           # Runs started by this job (or other GITHUB_TOKEN pushes) raise no further
           # events, so the job waits for them itself, up to the deadline.
@@ -79,9 +107,9 @@ jobs:
             if [ "$runs" != 0 ] && [ "$pending" = 0 ] && [ "$cpending" = 0 ] && { [ "$statuses" = 0 ] || [ "$sstate" = success ]; }; then
               behind=$(gh api "repos/$REPO/compare/$head...$base" --jq .ahead_by)
               if [ "$behind" = 0 ]; then
-                if gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$head"; then exit 0; fi
-                # Usually another pull request merged first; look again.
-                echo "#$PR could not be merged yet; re-checking."
+                if land "$head" "$base"; then exit 0; fi
+                # Usually another change landed on the base first; look again.
+                echo "#$PR could not be landed yet; re-checking."
                 updated=yes
                 sleep 15
                 continue
