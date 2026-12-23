@@ -13,6 +13,10 @@ Shared files for every repository owned by [oney-erge](https://github.com/oney-e
   and the branch is up to date, and leaves major version updates for review. To
   re-check one pull request: `gh workflow run dependabot-automerge.yml -R oney-erge/<repo> -f pr=<number>`.
 
+- **Web bundle.** [`.github/workflows/web-bundle.yml`](.github/workflows/web-bundle.yml) is a reusable
+  workflow for repositories that commit their built web app. It rebuilds the bundle on a
+  Dependabot npm pull request, so that the pull request can pass and merge.
+
 A change here applies to every repository at once.
 
 ## Repository baseline

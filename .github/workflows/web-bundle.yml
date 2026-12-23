@@ -1,0 +1,101 @@
+name: Rebuild a committed web bundle
+
+# Reusable. Some repositories commit their built web app so that running them needs
+# no Node, and their CI fails when the bundle no longer matches its source. Dependabot
+# changes the source's dependencies and cannot run the build, so its npm pull requests
+# always failed that check. This builds the bundle and adds it to the pull request.
+#
+# Two jobs on purpose: the updated dependencies run where the token can only read, and
+# the job that can write never runs them; it only commits the files they produced.
+#
+# The caller grants contents: write and actions: write, and has a
+# dependabot-automerge.yml: a push made with the workflow token starts no events, so
+# this asks that workflow to look again (it approves the held runs and waits for them).
+on:
+  workflow_call:
+    inputs:
+      source:
+        description: Folder with package.json and package-lock.json
+        type: string
+        required: true
+      bundle:
+        description: Folder the build writes, committed in the repository
+        type: string
+        required: true
+      node-version:
+        type: string
+        default: "22"
+
+jobs:
+  build:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - id: build
+        env:
+          SOURCE: ${{ inputs.source }}
+          BUNDLE: ${{ inputs.bundle }}
+        run: |
+          (cd "$SOURCE" && npm ci && npm run build)
+          if [ -n "$(git status --porcelain -- "$BUNDLE")" ]; then
+            git status --short -- "$BUNDLE"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The committed bundle already matches."
+          fi
+      - if: steps.build.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-bundle
+          path: ${{ inputs.bundle }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  commit:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Remove the old bundle
+        env:
+          BUNDLE: ${{ inputs.bundle }}
+        run: git rm -r --quiet -- "$BUNDLE"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-bundle
+          path: ${{ inputs.bundle }}
+      - name: Commit it to the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ inputs.bundle }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all -- "$BUNDLE"
+          git commit --quiet -m "Rebuild the web bundle"
+          # Refused when Dependabot has moved the branch on: its own event builds again.
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "HEAD:refs/heads/$BRANCH"
+          gh workflow run dependabot-automerge.yml -R "$GITHUB_REPOSITORY" -f pr="$PR"
