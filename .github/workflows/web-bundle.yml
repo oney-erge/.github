@@ -98,4 +98,5 @@ jobs:
           git commit --quiet -m "Rebuild the web bundle"
           # Refused when Dependabot has moved the branch on: its own event builds again.
           git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "HEAD:refs/heads/$BRANCH"
-          gh workflow run dependabot-automerge.yml -R "$GITHUB_REPOSITORY" -f pr="$PR"
+          gh workflow run dependabot-automerge.yml -R "$GITHUB_REPOSITORY" -f pr="$PR" ||
+            echo "::notice::Auto-merge is off here: approve the waiting runs on #$PR to check the new bundle."
